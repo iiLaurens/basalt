@@ -1,6 +1,7 @@
 // tests/freeweight/freeweight_gpu_test.cpp - GPU parity tests for fused projection & multi-chunk capture kernels.
 #include "basalt/freeweight/basis.hpp"
 #include "basalt/freeweight/projection.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -138,6 +139,85 @@ void test_multichunk_capture() {
     basalt::freeweight::capture_finish();
 }
 
+void test_fused_norm_pack() {
+    constexpr int32_t L = 4, active_l = 2, E = 6656, K = 3, T = 3;
+    constexpr float eps = 1e-5f, scale = 0.85f;
+    std::vector<float> dirs((size_t) L * K * E, 0.0f);
+    std::vector<uint8_t> active(L, 0);
+    active[active_l] = 1;
+
+    std::vector<float> raw((size_t) K * E);
+    for (int32_t j = 0; j < K; ++j)
+        for (int32_t i = 0; i < E; ++i)
+            raw[(size_t) j * E + i] = std::sin(0.09f * (float) ((j + 1) * (i + 2)));
+    basalt::freeweight::orthonormalize_layer(raw.data(), E, K, dirs.data() + (size_t) active_l * K * E);
+
+    std::vector<float> h_x((size_t) T * E), h_w(E);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(0.031f * (float) (i + 1)) * 1.5f;
+    for (int32_t i = 0; i < E; ++i) h_w[i] = 0.7f + 0.3f * std::cos(0.05f * (float) i);
+
+    std::vector<float> ref_x = h_x, ref_xn((size_t) T * E);
+    std::vector<uint16_t> ref_act((size_t) T * E);
+    const float* D = dirs.data() + (size_t) active_l * K * E;
+    for (int32_t t = 0; t < T; ++t) {
+        float* x = ref_x.data() + (size_t) t * E;
+        double dots[K] = {};
+        for (int32_t j = 0; j < K; ++j)
+            for (int32_t i = 0; i < E; ++i) dots[j] += (double) x[i] * (double) D[(size_t) j * E + i];
+        double ss = 0.0;
+        for (int32_t i = 0; i < E; ++i) {
+            double sub = 0.0;
+            for (int32_t j = 0; j < K; ++j) sub += dots[j] * (double) D[(size_t) j * E + i];
+            x[i] = (float) ((double) x[i] - (double) scale * sub);
+            ss += (double) x[i] * (double) x[i];
+        }
+        const float inv = 1.0f / std::sqrt((float) (ss / (double) E) + eps);
+        for (int32_t i = 0; i < E; ++i) {
+            const float v = x[i] * inv * h_w[i];
+            ref_xn[(size_t) t * E + i] = v;
+            ref_act[(size_t) t * E + i] = basalt::kernels::bf16_from_f32(v);
+        }
+    }
+
+    std::string err;
+    check(basalt::freeweight::upload(dirs, active, L, E, K, basalt::freeweight::Mode::Project, scale, 1, L - 1, {}, err),
+          "fused norm_pack upload");
+    float *d_x = nullptr, *d_w = nullptr, *d_xn = nullptr;
+    uint16_t* d_act = nullptr;
+    check(cudaMalloc(&d_x, h_x.size() * 4) == cudaSuccess, "malloc x");
+    check(cudaMalloc(&d_w, h_w.size() * 4) == cudaSuccess, "malloc w");
+    check(cudaMalloc(&d_xn, h_x.size() * 4) == cudaSuccess, "malloc xn");
+    check(cudaMalloc(&d_act, h_x.size() * 2) == cudaSuccess, "malloc act");
+    check(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess, "H2D x");
+    check(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess, "H2D w");
+
+    basalt::freeweight::on_layer_end_norm_pack(active_l, d_x, T, d_w, eps, d_act, d_xn, nullptr);
+    check(cudaDeviceSynchronize() == cudaSuccess, "sync fused");
+
+    std::vector<float> got_x(h_x.size()), got_xn(h_x.size());
+    std::vector<uint16_t> got_act(h_x.size());
+    check(cudaMemcpy(got_x.data(), d_x, h_x.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H x");
+    check(cudaMemcpy(got_xn.data(), d_xn, h_x.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H xn");
+    check(cudaMemcpy(got_act.data(), d_act, h_x.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H act");
+
+    double err_x = 0.0, err_xn = 0.0;
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        err_x = std::max(err_x, std::fabs((double) got_x[i] - (double) ref_x[i]));
+        err_xn = std::max(err_xn, std::fabs((double) got_xn[i] - (double) ref_xn[i]));
+    }
+    check(err_x < 1e-4, "fused norm_pack projected x matches CPU reference");
+    check(err_xn < 1e-4, "fused norm_pack xn matches CPU reference");
+    // Verify BF16 act matches within 1 ULP of bf16
+    int bad_bf16 = 0;
+    for (size_t i = 0; i < h_x.size(); ++i) {
+        if (std::abs((int) got_act[i] - (int) ref_act[i]) > 1) ++bad_bf16;
+    }
+    check(bad_bf16 == 0, "fused norm_pack bf16 act matches CPU reference");
+
+    cudaFree(d_x); cudaFree(d_w); cudaFree(d_xn); cudaFree(d_act);
+    basalt::freeweight::unload();
+}
+
 }  // namespace
 
 int main() {
@@ -148,9 +228,11 @@ int main() {
     }
     run_project_case(3072, 3, 5, 3, basalt::freeweight::Mode::Project, 0.85f);
     run_project_case(3072, 3, 4, 3, basalt::freeweight::Mode::ProjectPos, 1.0f);
-    run_project_case(5120, 3, 3, 1, basalt::freeweight::Mode::Project, 1.0f);   // general path (> 4096)
+    run_project_case(6656, 3, 3, 1, basalt::freeweight::Mode::Project, 1.0f);   // wide fast path (<= 8192)
+    run_project_case(9216, 3, 2, 1, basalt::freeweight::Mode::Project, 1.0f);   // general path (> 8192)
     run_project_case(1024, 1, 2, 4, basalt::freeweight::Mode::Add, 0.5f);
     test_multichunk_capture();
+    test_fused_norm_pack();
     if (g_fail == 0) {
         std::cout << "freeweight_gpu_test: PASS\n";
         return 0;

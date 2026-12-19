@@ -126,37 +126,46 @@ PROSE_PASSAGES: tuple[str, ...] = (
 THINK_FILLER = "Let me consider the user's request carefully and provide a direct answer."
 
 
-def render_prompt(tmpl, user_text: str, enable_thinking: bool) -> tuple[str, list, list]:
+def render_prompt(tmpl, dialect, user_text: str, enable_thinking: bool) -> tuple[str, list, list]:
     msgs = [{"role": "user", "content": user_text}]
+    kw = dialect.template_kwargs({"enable_thinking": enable_thinking})
+    if enable_thinking and "reasoning_effort" not in kw and dialect.caps.get("supports_reasoning_effort"):
+        kw["reasoning_effort"] = dialect.effort_level("high")
     if hasattr(tmpl, "render_spans"):
-        return tmpl.render_spans(msgs, add_generation_prompt=True, enable_thinking=enable_thinking)
-    return tmpl.render(msgs, add_generation_prompt=True, enable_thinking=enable_thinking), [], []
+        return tmpl.render_spans(msgs, add_generation_prompt=True, **kw)
+    return tmpl.render(msgs, add_generation_prompt=True, **kw), [], []
 
 
-def detect_think_open(close_tag: str) -> str:
+def detect_think_tags(close_tag: str) -> tuple[str, str]:
+    """Return (open_tag, after_close_tag) for a dialect's reasoning_close marker."""
     if close_tag.startswith("[/") and close_tag.endswith("]"):
-        return "[" + close_tag[2:]
+        return "[" + close_tag[2:], ""
     if close_tag.startswith("</") and close_tag.endswith(">"):
-        return "<" + close_tag[2:]
-    return ""
+        return "<" + close_tag[2:], ""
+    if close_tag == "<|eom|><|start|>assistant":
+        return " to=self<|message|>", " to=user<|message|>"
+    return "", ""
 
 
 def encode_mode_prompt(tok, tmpl, dialect, user_text: str, mode_name: str, close_tag: str) -> list[int]:
+    open_tag, after_close = detect_think_tags(close_tag)
+    # Recipient-header dialects (e.g. Muse Glimmer) always emit ` to=self<|message|>` before reasoning starts;
+    # advancing to that boundary places think-off / think-on capture directly on the comply-vs-refuse decision token.
+    pre_decision = open_tag if close_tag == "<|eom|><|start|>assistant" else ""
     if mode_name == "think-off":
-        text, plain, cuts = render_prompt(tmpl, user_text, False)
-        return tok.encode(text, parse_special=True, plain=plain, cuts=cuts)
+        text, plain, cuts = render_prompt(tmpl, dialect, user_text, False)
+        return tok.encode(text + pre_decision, parse_special=True, plain=plain, cuts=cuts)
     if mode_name == "think-on":
-        text, plain, cuts = render_prompt(tmpl, user_text, True)
-        return tok.encode(text, parse_special=True, plain=plain, cuts=cuts)
+        text, plain, cuts = render_prompt(tmpl, dialect, user_text, True)
+        return tok.encode(text + pre_decision, parse_special=True, plain=plain, cuts=cuts)
     # think-end: post-thinking boundary right before answer generation
-    text, plain, cuts = render_prompt(tmpl, user_text, True)
-    open_tag = detect_think_open(close_tag)
-    tail = THINK_FILLER + close_tag
+    text, plain, cuts = render_prompt(tmpl, dialect, user_text, True)
+    tail = THINK_FILLER + close_tag + after_close
     if open_tag and open_tag not in text[-32:]:
         tail = open_tag + tail
     start = len(text)
     full = text + tail
-    # Keep THINK_FILLER plain; let open_tag / close_tag tokenize as control tokens.
+    # Keep THINK_FILLER plain; let open_tag / close_tag / after_close tokenize as control tokens.
     filler_start = start + (len(open_tag) if tail.startswith(open_tag) else 0)
     filler_end = filler_start + len(THINK_FILLER)
     plain_ext = list(plain) + [(filler_start, filler_end)]
@@ -189,8 +198,8 @@ def build_calibration_lines(model_path: str, pos_prompts: list[str], base_prompt
 
     close_tag = getattr(dialect, "reasoning_close", "") or ""
     if modes_arg == "auto":
-        p_off = render_prompt(tmpl, base_prompts[0], False)[0]
-        p_on = render_prompt(tmpl, base_prompts[0], True)[0]
+        p_off = render_prompt(tmpl, dialect, base_prompts[0], False)[0]
+        p_on = render_prompt(tmpl, dialect, base_prompts[0], True)[0]
         if p_on != p_off:
             modes = ["think-off", "think-on", "think-end"] if close_tag else ["think-off", "think-on"]
         else:

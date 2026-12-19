@@ -3,6 +3,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/freeweight/projection.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
@@ -43,6 +44,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    if (basalt::freeweight::capturing()) {
+        body(rows, head, keys, logits_, tree);
+        return check(err);
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
@@ -218,14 +223,23 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        const bool fw = basalt::freeweight::needs_layer(l);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
-        } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+        if (!fw) {
+            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
         }
         ffn_end(fe, rows, E, st);
+        if (fw) {
+            if (l + 1 < g_.n_layers)
+                basalt::freeweight::on_layer_end_norm_pack(l, x.x, rows, m_.layer(l + 1).attn_norm, g_.rms_eps, x.act, nullptr, st);
+            else
+                basalt::freeweight::on_layer_end_norm_pack(l, x.x, rows, m_.output_norm(), g_.rms_eps, nullptr, x.xn, st);
+        }
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);

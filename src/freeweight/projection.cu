@@ -2,6 +2,8 @@
 #include "basalt/freeweight/projection.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,8 +15,8 @@
 namespace basalt::freeweight {
 namespace {
 
-constexpr int kThreads = 256;
-constexpr int kMaxRegK = 16;   // fast register path up to n_embd = 4096
+constexpr int kThreads = 512;
+constexpr int kMaxRegK = 16;   // fast single-pass register path up to n_embd = 8192
 constexpr int kFastDir = 8;    // fast multi-direction unrolled path up to n_dir = 8
 constexpr int kDevices = 64;
 
@@ -74,9 +76,9 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
     return smem[0];
 }
 
-// Fast register-resident multi-direction kernel for n_embd <= 4096 and n_dir <= 8:
-// one read of x, all n_dir dot products in registers, one write of x.
-__global__ void project_fast_kernel(
+// Fast register-resident multi-direction kernel for n_embd <= 8192 and n_dir <= 8:
+// one read of x, all n_dir dot products in registers, one write of x. PDL-pipelined on Blackwell.
+__global__ void __launch_bounds__(kThreads) project_fast_kernel(
     float* __restrict__ R,
     const float* __restrict__ layer_dir,
     const int* __restrict__ on,
@@ -85,6 +87,8 @@ __global__ void project_fast_kernel(
     int n_embd,
     int n_dir,
     int64_t row_stride) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     if (*on == 0 || scale == 0.0f) return;
     const int64_t t = blockIdx.x;
     const int c = blockIdx.y;
@@ -138,8 +142,112 @@ __global__ void project_fast_kernel(
     }
 }
 
-// General fallback kernel for arbitrary n_embd (> 4096) or n_dir (> 8).
-__global__ void project_general_kernel(
+// Fused single-pass PDL kernel: optional projection on R ([T][n_embd]) + RMSNorm(R, next_w, eps) -> act_bf16 / xn.
+// Preloads next_w into registers before pdl_wait() so weight loads overlap with the previous kernel's tail.
+__global__ void __launch_bounds__(kThreads) project_norm_pack_fast_kernel(
+    float* __restrict__ R,
+    const float* __restrict__ layer_dir,
+    const int* __restrict__ on,
+    int mode,
+    float scale,
+    int n_embd,
+    int n_dir,
+    const float* __restrict__ next_w,
+    float eps,
+    uint16_t* __restrict__ act_bf16,
+    float* __restrict__ xn_f32) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
+    const bool steer = (layer_dir != nullptr && on != nullptr && *on != 0 && scale != 0.0f);
+    float nw[kMaxRegK];
+#pragma unroll
+    for (int k = 0; k < kMaxRegK; ++k) {
+        const int d = threadIdx.x + k * kThreads;
+        nw[k] = (d < n_embd && next_w != nullptr) ? next_w[d] : 0.0f;
+    }
+
+    const int64_t t = blockIdx.x;
+    float* r = R + t * (int64_t) n_embd;
+    float x[kMaxRegK];
+    float dots[kFastDir];
+#pragma unroll
+    for (int j = 0; j < kFastDir; ++j) dots[j] = 0.0f;
+
+    __shared__ float smem[kThreads / 32];
+    float ss = 0.0f;
+
+    if (steer && mode != (int) Mode::Add) {
+#pragma unroll
+        for (int k = 0; k < kMaxRegK; ++k) {
+            const int d = threadIdx.x + k * kThreads;
+            if (d < n_embd) {
+                const float xv = r[d];
+                x[k] = xv;
+                for (int j = 0; j < n_dir; ++j) {
+                    dots[j] = fmaf(xv, layer_dir[(int64_t) j * n_embd + d], dots[j]);
+                }
+            }
+        }
+        __shared__ float coeffs[kFastDir];
+        for (int j = 0; j < n_dir; ++j) {
+            float tot = block_reduce_sum(dots[j], smem);
+            if (threadIdx.x == 0) {
+                if (mode == (int) Mode::ProjectPos && tot < 0.0f) tot = 0.0f;
+                coeffs[j] = tot * scale;
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int k = 0; k < kMaxRegK; ++k) {
+            const int d = threadIdx.x + k * kThreads;
+            if (d < n_embd) {
+                float xv = x[k];
+                for (int j = 0; j < n_dir; ++j) {
+                    xv = fmaf(-coeffs[j], layer_dir[(int64_t) j * n_embd + d], xv);
+                }
+                x[k] = xv;
+                r[d] = xv;
+                ss = fmaf(xv, xv, ss);
+            }
+        }
+    } else if (steer) {
+#pragma unroll
+        for (int k = 0; k < kMaxRegK; ++k) {
+            const int d = threadIdx.x + k * kThreads;
+            if (d < n_embd) {
+                const float xv = fmaf(scale, layer_dir[d], r[d]);
+                x[k] = xv;
+                r[d] = xv;
+                ss = fmaf(xv, xv, ss);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < kMaxRegK; ++k) {
+            const int d = threadIdx.x + k * kThreads;
+            if (d < n_embd) {
+                const float xv = r[d];
+                x[k] = xv;
+                ss = fmaf(xv, xv, ss);
+            }
+        }
+    }
+
+    if (next_w == nullptr) return;
+    const float inv_rms = rsqrtf(block_reduce_sum(ss, smem) / (float) n_embd + eps);
+#pragma unroll
+    for (int k = 0; k < kMaxRegK; ++k) {
+        const int d = threadIdx.x + k * kThreads;
+        if (d < n_embd) {
+            const float v = x[k] * inv_rms * nw[k];
+            if (act_bf16 != nullptr) act_bf16[t * (int64_t) n_embd + d] = basalt::kernels::bf16_from_f32(v);
+            if (xn_f32 != nullptr) xn_f32[t * (int64_t) n_embd + d] = v;
+        }
+    }
+}
+
+// General fallback kernel for arbitrary n_embd (> 8192) or n_dir (> 8).
+__global__ void __launch_bounds__(kThreads) project_general_kernel(
     float* __restrict__ R,
     const float* __restrict__ layer_dir,
     const int* __restrict__ on,
@@ -148,6 +256,8 @@ __global__ void project_general_kernel(
     int n_embd,
     int n_dir,
     int64_t row_stride) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
     if (*on == 0 || scale == 0.0f) return;
     const int64_t t = blockIdx.x;
     const int c = blockIdx.y;
@@ -405,15 +515,69 @@ void on_layer_end_slow(int64_t layer, float* R, int64_t T, int64_t n_streams, in
     const float* layer_dir = t.dir + (size_t) layer * (size_t) g_st.n_dir * (size_t) g_st.n_embd;
     const dim3 grid((unsigned) T, (unsigned) n_streams);
     if (g_st.n_embd <= kThreads * kMaxRegK && g_st.n_dir <= kFastDir) {
-        project_fast_kernel<<<grid, kThreads, 0, cs>>>(
-            R, layer_dir, t.on, (int) g_st.mode, g_st.scale, g_st.n_embd, g_st.n_dir, row_stride_floats);
+        basalt::kernels::launch_pdl(project_fast_kernel, grid, dim3(kThreads), 0, cs,
+                                    R, layer_dir, t.on, (int) g_st.mode, g_st.scale, g_st.n_embd, g_st.n_dir, row_stride_floats);
     } else {
-        project_general_kernel<<<grid, kThreads, 0, cs>>>(
-            R, layer_dir, t.on, (int) g_st.mode, g_st.scale, g_st.n_embd, g_st.n_dir, row_stride_floats);
+        basalt::kernels::launch_pdl(project_general_kernel, grid, dim3(kThreads), 0, cs,
+                                    R, layer_dir, t.on, (int) g_st.mode, g_st.scale, g_st.n_embd, g_st.n_dir, row_stride_floats);
     }
     if (cudaPeekAtLastError() != cudaSuccess) {
         throw std::runtime_error("freeweight: projection kernel launch failed");
     }
+}
+
+void on_layer_end_norm_pack(
+    int64_t layer,
+    float* R,
+    int64_t T,
+    const float* next_w,
+    float eps,
+    void* act_bf16,
+    float* xn_f32,
+    void* stream) {
+    if (R == nullptr || T < 1) return;
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    const int32_t embd = active_n_embd();
+
+    // Capture path: record stock activations first, then run pure norm_pack via the fused kernel with layer_dir = nullptr.
+    if (detail::g_capturing.load(std::memory_order_relaxed)) {
+        on_layer_end_slow(layer, R, T, 1, embd, stream);
+        if (next_w != nullptr && embd > 0 && embd <= kThreads * kMaxRegK) {
+            basalt::kernels::launch_pdl(project_norm_pack_fast_kernel, dim3((unsigned) T), dim3(kThreads), 0, cs,
+                                        R, (const float*) nullptr, (const int*) nullptr, 0, 0.0f, embd, 0,
+                                        next_w, eps, static_cast<uint16_t*>(act_bf16), xn_f32);
+            if (cudaPeekAtLastError() != cudaSuccess) {
+                throw std::runtime_error("freeweight: norm_pack kernel launch failed");
+            }
+        }
+        return;
+    }
+
+    const bool do_proj = covers(layer);
+    const float* layer_dir = nullptr;
+    const int* on_ptr = nullptr;
+    if (do_proj) {
+        const DevTables& t = g_st.dev[cur_device()];
+        if (t.dir == nullptr) {
+            throw std::runtime_error("freeweight: projection table is not uploaded on current CUDA device");
+        }
+        layer_dir = t.dir + (size_t) layer * (size_t) g_st.n_dir * (size_t) g_st.n_embd;
+        on_ptr = t.on;
+    }
+
+    if (embd > 0 && embd <= kThreads * kMaxRegK && (!do_proj || g_st.n_dir <= kFastDir)) {
+        basalt::kernels::launch_pdl(project_norm_pack_fast_kernel, dim3((unsigned) T), dim3(kThreads), 0, cs,
+                                    R, layer_dir, on_ptr, (int) g_st.mode, g_st.scale, embd, g_st.n_dir,
+                                    next_w, eps, static_cast<uint16_t*>(act_bf16), xn_f32);
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            throw std::runtime_error("freeweight: fused project_norm_pack launch failed");
+        }
+        return;
+    }
+
+    // Fallback for n_embd > 8192 or n_dir > 8.
+    if (do_proj) on_layer_end_slow(layer, R, T, 1, embd, stream);
+    throw std::runtime_error("freeweight: on_layer_end_norm_pack supports n_embd <= 8192 and n_dir <= 8");
 }
 
 bool capture_prepare(int32_t n_layers, int32_t n_embd, int32_t max_samples, std::string& err) {

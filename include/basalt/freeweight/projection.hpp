@@ -77,6 +77,19 @@ inline void on_layer_end(int64_t layer, float* R, int64_t T, int64_t n_streams, 
     on_layer_end_slow(layer, R, T, n_streams, row_stride_floats, stream);
 }
 
+/// Fused single-pass PDL kernel for single-stream models whose layer end is followed by RMSNorm + BF16 pack
+/// (and/or FP32 normed output `xn`): projects `R` ([T][n_embd]) in-place when `layer` is covered and enabled,
+/// and computes `rms(R) * next_w` into `act_bf16` (if non-null) and `xn_f32` (if non-null) in one register pass.
+void on_layer_end_norm_pack(
+    int64_t layer,
+    float* R,
+    int64_t T,
+    const float* next_w,
+    float eps,
+    void* act_bf16,
+    float* xn_f32,
+    void* stream);
+
 // ---- Extraction-time activation capture (zero extra VRAM; uses mapped pinned host buffer) ----
 
 bool capture_prepare(int32_t n_layers, int32_t n_embd, int32_t max_samples, std::string& err);
