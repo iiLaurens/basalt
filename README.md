@@ -148,6 +148,10 @@ STQ-Trellis packs use Hadamard-rotated trellis coding with mixed-bitrate allocat
 
 All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
 
+## Control vectors
+
+Pre-extracted orthogonal-projection maps for this fork: [BroLaurens/unlocked-steer-vectors-basalt](https://huggingface.co/BroLaurens/unlocked-steer-vectors-basalt) (`tools/freeweight_extract.py` regenerates them).
+
 ## Video
 
 Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4, GLM-5.3-Flash and Mistral 5 Nano do not. A video is named like an image in a chat message, and needs
