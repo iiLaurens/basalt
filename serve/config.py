@@ -672,7 +672,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not ok(value):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected {expected}")
             out[key] = convert(value)
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "control_vector"):
             if not isinstance(value, bool):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")

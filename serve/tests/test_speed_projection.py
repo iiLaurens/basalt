@@ -62,6 +62,8 @@ class Http(unittest.TestCase):
     def test_false_reaches_the_engine_as_cvec_0(self):
         self.assertIn(" cvec=0", self.sent(**{KEY: False}))
         self.assertIn(" cvec=1", self.sent(**{KEY: True}))
+        self.assertIn(" cvec=0", self.sent(control_vector=False))
+        self.assertIn(" cvec=1", self.sent(control_vector=True))
 
     def test_absent_sends_no_cvec_key(self):
         for extra in ({}, {KEY: None}):
