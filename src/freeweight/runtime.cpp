@@ -201,6 +201,7 @@ void handle_serve_command(
         const std::string modes_csv = find_kv(kvs, "modes", "think-off");
         const int32_t max_active = std::max<int32_t>(1, std::atoi(find_kv(kvs, "max_layers", "22").c_str()));
         const int32_t max_pcs = std::max<int32_t>(0, std::atoi(find_kv(kvs, "max_pcs", "32").c_str()));
+        const int32_t max_harmless = std::max<int32_t>(0, std::atoi(find_kv(kvs, "max_harmless", "512").c_str()));
         const bool do_apply = find_kv(kvs, "apply", "0") != "0";
         Mode mode = Mode::Project;
         if (const std::string ms = find_kv(kvs, "mode"); !ms.empty() && !parse_mode(ms, mode)) {
@@ -287,18 +288,24 @@ void handle_serve_command(
 
         std::vector<std::vector<double>> sum_pos((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
         std::vector<std::vector<double>> sum_neg((size_t) n_modes, std::vector<double>(layer_embd, 0.0));
+        const int32_t harmless_cap = (max_harmless > 0 && total_harmless_vecs > max_harmless)
+            ? max_harmless : total_harmless_vecs;
         std::vector<std::vector<float>> harmless_all((size_t) n_layers);
         for (int32_t il = 0; il < n_layers; ++il) {
-            harmless_all[(size_t) il].resize((size_t) std::max<int32_t>(1, total_harmless_vecs) * (size_t) n_embd, 0.0f);
+            harmless_all[(size_t) il].resize((size_t) std::max<int32_t>(1, harmless_cap) * (size_t) n_embd, 0.0f);
         }
 
-        int32_t harmless_slot = 0;
+        int32_t harmless_stored = 0;
+        const int32_t progress_every = std::max<int32_t>(500, n_prompts / 20);
         std::vector<int32_t> visit_order;
         std::vector<float> cur_acts;
         std::vector<int32_t> cur_order;
 
         for (int32_t p = 0; p < n_prompts; ++p) {
             basalt::core::progress_beat();
+            if ((p + 1) % progress_every == 0 || p + 1 == n_prompts) {
+                basalt::log::info("basalt cvec", "extract progress %d/%d", p + 1, n_prompts);
+            }
             const PromptItem& item = prompts[(size_t) p];
             const int32_t nt = (int32_t) item.tokens.size();
             if (item.kind == 2 && nt < 4) continue;
@@ -354,28 +361,28 @@ void handle_serve_command(
                     const float* src0 = cur_acts.data() + ((size_t) il * n_samp + 0) * (size_t) n_embd;
                     double* dst = sum_neg[(size_t) item.mode_idx].data() + (size_t) il * (size_t) n_embd;
                     for (int32_t i = 0; i < n_embd; ++i) dst[i] += (double) src0[i];
-                    if (harmless_slot < total_harmless_vecs) {
-                        std::memcpy(harmless_all[(size_t) il].data() + (size_t) harmless_slot * (size_t) n_embd,
+                    if (harmless_stored < harmless_cap) {
+                        std::memcpy(harmless_all[(size_t) il].data() + (size_t) harmless_stored * (size_t) n_embd,
                                     src0, (size_t) n_embd * sizeof(float));
                     }
                 }
-                ++harmless_slot;
-                if (item.want_mid && n_samp >= 2 && harmless_slot < total_harmless_vecs) {
+                if (harmless_stored < harmless_cap) ++harmless_stored;
+                if (item.want_mid && n_samp >= 2 && harmless_stored < harmless_cap) {
                     for (int32_t il = 0; il < n_layers; ++il) {
                         const float* src1 = cur_acts.data() + ((size_t) il * n_samp + 1) * (size_t) n_embd;
-                        std::memcpy(harmless_all[(size_t) il].data() + (size_t) harmless_slot * (size_t) n_embd,
+                        std::memcpy(harmless_all[(size_t) il].data() + (size_t) harmless_stored * (size_t) n_embd,
                                     src1, (size_t) n_embd * sizeof(float));
                     }
-                    ++harmless_slot;
+                    ++harmless_stored;
                 }
             } else {
-                for (size_t si = 0; si < n_samp && harmless_slot < total_harmless_vecs; ++si) {
+                for (size_t si = 0; si < n_samp && harmless_stored < harmless_cap; ++si) {
                     for (int32_t il = 0; il < n_layers; ++il) {
                         const float* src = cur_acts.data() + ((size_t) il * n_samp + si) * (size_t) n_embd;
-                        std::memcpy(harmless_all[(size_t) il].data() + (size_t) harmless_slot * (size_t) n_embd,
+                        std::memcpy(harmless_all[(size_t) il].data() + (size_t) harmless_stored * (size_t) n_embd,
                                     src, (size_t) n_embd * sizeof(float));
                     }
-                    ++harmless_slot;
+                    ++harmless_stored;
                 }
             }
         }
@@ -400,7 +407,7 @@ void handle_serve_command(
 
         std::vector<float> mode_diffs(layer_stride);
         std::vector<float> basis_buf(layer_stride);
-        const int32_t k_harmless_pcs = max_pcs > 0 ? std::max<int32_t>(std::min<int32_t>(8, max_pcs), std::min<int32_t>(max_pcs, harmless_slot / 4)) : 0;
+        const int32_t k_harmless_pcs = max_pcs > 0 ? std::max<int32_t>(std::min<int32_t>(8, max_pcs), std::min<int32_t>(max_pcs, harmless_stored / 4)) : 0;
 
         for (int32_t il : active_layers) {
             for (int32_t m = 0; m < n_modes; ++m) {
@@ -413,7 +420,7 @@ void handle_serve_command(
             }
             const int32_t n_valid = compute_layer_basis(
                 harmless_all[(size_t) il].data(),
-                harmless_slot,
+                harmless_stored,
                 mode_diffs.data(),
                 n_modes,
                 n_embd,
