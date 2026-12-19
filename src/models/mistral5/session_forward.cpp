@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/freeweight/projection.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -56,8 +57,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     bool ok = true;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        if (embeds) {
-            replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+        if (embeds || basalt::freeweight::capturing()) {
+            if (embeds) replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+            else embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
@@ -425,6 +427,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             prompt_->mlp(up, down, rows, w.upd, stream_);
         }
     };
+    const auto hook_end = [&](int il) {
+        if (basalt::freeweight::needs_layer(il)) {
+            step({}, {}, 0);
+            basalt::freeweight::on_layer_end(il, w.streams, rows, kStreams, (int64_t) kStreams * E, stream_);
+        }
+    };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
@@ -433,6 +441,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            hook_end((int) bi);
             continue;
         }
         // After sparse attention the card's experts can finish before the shared MLP. Collect
@@ -486,7 +495,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
-        if (b.moe.layer < 0) continue;
+        if (b.moe.layer < 0) {
+            hook_end((int) bi);
+            continue;
+        }
         ffn(b, b.moe.sh_up, b.moe.sh_down);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
@@ -494,9 +506,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             else finish();
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        hook_end((int) bi);
     }
     if (only_block >= 0) {
-        step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
+        if (pend.u) step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
         return;
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;

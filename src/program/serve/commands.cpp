@@ -267,6 +267,16 @@ Flow Runtime::dispatch() {
         enc_command(line);
         return Flow::next;
     }
+    if (line.rfind("FREEWEIGHT ", 0) == 0) {
+        if (batch_on()) {
+            std::printf("ERR FREEWEIGHT: not while batch slots are decoding\n");
+            std::fflush(stdout);
+        } else {
+            const BusyScope busy_scope("freeweight");
+            freeweight_command(line);
+        }
+        return Flow::next;
+    }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;
         if (batch_on()) verr = "VRAM: not while batch slots are decoding";

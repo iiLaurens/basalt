@@ -46,6 +46,18 @@ bool upload_here(std::string& err) {
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// Folded hyper-connection write only (no steering), used before delegating to basalt::freeweight::on_layer_end.
+__global__ void cvec_write_only_kernel(float* __restrict__ R, int n, int hc, int64_t r_ld,
+                                       const float* __restrict__ bo, int64_t bo_ld,
+                                       const float* __restrict__ inj, int64_t inj_ld) {
+    const int64_t t = blockIdx.x;
+    const int c = blockIdx.y;
+    float* r = R + t * r_ld + (int64_t) c * n;
+    const float w = 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc);
+    const float* b = bo + t * bo_ld;
+    for (int d = threadIdx.x; d < n; d += THREADS) r[d] = fmaf(b[d], w, r[d]);
+}
+
 // one block per (token, stream): the pending write, then h . v over the stream, then the update.  The tokens ride the
 // grid's x, whose limit is 2^31 - 1: grid y stops at 65535, a prompt chunk of 65536 rows and more.
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
@@ -164,7 +176,19 @@ bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }
 
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream) {
-    if (!g_cvec.loaded() || T < 1) return;
+    if (T < 1) return;
+    if (basalt::freeweight::needs_layer(layer)) {
+        const int32_t embd = basalt::freeweight::active_n_embd();
+        const int64_t hc = write ? inj_ld : (embd > 0 ? r_ld / embd : 1);
+        if (write && bo != nullptr && inj != nullptr && embd > 0 && hc > 0) {
+            const dim3 grid((unsigned) T, (unsigned) hc);
+            cvec_write_only_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, embd, (int) hc, r_ld, bo, bo_ld, inj, inj_ld);
+            if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: write launch failed");
+        }
+        basalt::freeweight::on_layer_end(layer, R, T, hc, r_ld, stream);
+        return;
+    }
+    if (!g_cvec.loaded()) return;
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
     const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);

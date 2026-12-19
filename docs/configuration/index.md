@@ -283,18 +283,19 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+A GGUF control vector added to or projected out of the residual stream. The server's `sampling.control_vector` (or its
+legacy alias `sampling.experimental_speed_projection`) switches it per request: `false` runs a request as the stock
+model, bit for bit. One engine has one switch, which every running slot shares. A split or a peer's prompt stage keeps
+it on every card: each stage applies the vector to the steered layers it reads.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | A control vector GGUF at scale 1. |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Control vectors (1D or 2D orthogonal basis GGUFs) with their scales. |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Layers the control vector applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project`, `project-pos` | `add` (or file `mode_hint`) | `add`: h += s v. `project`: h -= s sum_j (h.d_j) d_j. `project-pos`: positive half-space projection. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Each layer's own direction, or layer L's everywhere. |
 
 ## Thinking in Responses output
 

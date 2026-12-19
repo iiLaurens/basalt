@@ -16,6 +16,8 @@
 // write, with the fused read's own arithmetic.
 #pragma once
 
+#include "basalt/freeweight/projection.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,7 +34,10 @@ struct Cvec {
     bool loaded() const { return dir != nullptr; }
     /// Layer l's FFN write is followed by the vector (with a real direction there).  Decided at load time, never
     /// per request: it changes where the residual write happens, so the graphs depend on it.
-    bool covers(int64_t l) const { return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l]; }
+    bool covers(int64_t l) const {
+        if (basalt::freeweight::needs_layer(l)) return true;
+        return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l];
+    }
     std::vector<bool> steered;    ///< host copy of s_l != 0
 };
 

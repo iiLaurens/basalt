@@ -6,6 +6,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/freeweight/runtime.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -530,6 +531,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (started.model->context() != 0) o.max_context = started.model->context();
         if (o.batch > 0) o.batch = (int) started.sessions.size();   // a model may make fewer slots than asked (the memory left)
         if (o.serve) return basalt::program::serve::run_session(o, model_file, *adapter, started);
+        {
+            std::vector<int> devs;
+            for (const basalt::model::GpuCards::Card& c : o.gpus.cards) devs.push_back(c.device);
+            std::string fw_err;
+            if (!basalt::freeweight::apply_startup(o.cvec, model_file, o.model, desc, devs, fw_err))
+                return fatal_start_error(fw_err);
+        }
         if (o.diag_batch_check) {   // every session's windows alone from a fresh start against the same windows in company, bitwise
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
             std::vector<basalt::model::ModelSession*> ss;

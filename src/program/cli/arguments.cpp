@@ -310,6 +310,49 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         if (code != 0) return code;
         break;
     }
+    case Flag::control_vector: o.cvec.files.push_back({text, 1.0f}); break;
+    case Flag::control_vector_scaled: {
+        std::stringstream list(args.next(row.name));
+        std::string item;
+        while (std::getline(list, item, ',')) {
+            const size_t colon = item.rfind(':');
+            char* end = nullptr;
+            const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
+            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
+                return 2;
+            }
+            o.cvec.files.push_back({item.substr(0, colon), sc});
+        }
+        break;
+    }
+    case Flag::control_vector_layer_range: {
+        model::FlagValue first, last;
+        int code = 0;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return code;
+        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return code;
+        o.cvec.layer_start = (int32_t) first.number;
+        o.cvec.layer_end = (int32_t) last.number;
+        break;
+    }
+    case Flag::cvec_mode:
+        basalt::freeweight::parse_mode(text, o.cvec.mode);
+        o.cvec.mode_given = true;
+        break;
+    case Flag::cvec_dir: {
+        const std::string d = args.next(row.name);
+        if (d == "per-layer") o.cvec.single_layer = -1;
+        else if (d.rfind("single:", 0) == 0) {
+            model::FlagValue layer;
+            int code = 0;
+            if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return code;
+            o.cvec.single_layer = (int32_t) layer.number;
+        } else {
+            basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str());
+            return 2;
+        }
+        break;
+    }
     default: {   // a model's own
         int code = 0;
         if (adapter == nullptr || !adapter->apply_flag(row, v, args, o, code)) {

@@ -13,6 +13,8 @@
 #include "../measure/dump_set.hpp"
 #include "../measure/gpu_modes.hpp"
 #include "../serve/loans.hpp"
+#include "basalt/freeweight/projection.hpp"
+#include "basalt/freeweight/runtime.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/program/grammar/guard.hpp"

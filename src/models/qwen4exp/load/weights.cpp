@@ -329,12 +329,20 @@ int weights(Context& context) {
     }
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
-    if (!o.cvec_files.empty()) {
+    if (o.cvec.active()) {
+        std::vector<int> devs;
+        for (const basalt::model::GpuCards::Card& c : o.gpus.cards) devs.push_back(c.device);
+        basalt::model::ModelDesc fw_desc;
+        fw_desc.arch = "qwen4exp";
+        fw_desc.n_layers = g.n_layers;
+        fw_desc.n_embd = g.n_embd;
         std::string ce;
-        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
+        if (!basalt::freeweight::apply_startup(o.cvec, *context.model_file, o.model, fw_desc, devs, ce)) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
             return 2;
         }
+        const auto st = basalt::freeweight::status();
+        cvec_summary = std::string(basalt::freeweight::mode_name(st.mode)) + ":" + std::to_string(st.first) + "-" + std::to_string(st.last);
         if (tp_on) {
             const basalt::core::OnDevice on1(context.tp->dev);
             if (!basalt::kernels::cvec_replicate(ce)) {

@@ -1,6 +1,8 @@
 // src/program/serve/session_runtime.hpp - the shared server over a model's ModelSession: one token per window.
 #pragma once
 
+#include "basalt/freeweight/projection.hpp"
+#include "basalt/freeweight/runtime.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
 
@@ -91,6 +93,7 @@ public:
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
+    void freeweight_command(const std::string& cmd) override;
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
@@ -369,7 +372,10 @@ private:
     Flow complete_begin() override;
     Flow make_room() override;
     bool release_room() override;
-    void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
+    void set_cvec() override {
+        rt_.session().set_control_vector(want_cvec);
+        basalt::freeweight::set_enabled(want_cvec);
+    }
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;

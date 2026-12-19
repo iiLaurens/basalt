@@ -113,6 +113,15 @@ int SessionRuntime::init_after_input() {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             return 1;
         }
+    if (!basalt::freeweight::loaded()) {
+        std::vector<int> devs;
+        for (const basalt::model::GpuCards::Card& c : o.gpus.cards) devs.push_back(c.device);
+        std::string fw_err;
+        if (!basalt::freeweight::apply_startup(o.cvec, model_file, o.model, model_.desc(), devs, fw_err)) {
+            basalt::log::error("basalt serve", "%s", fw_err.c_str());
+            return 1;
+        }
+    }
     note_free_vram();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
@@ -185,6 +194,14 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
         return;
     }
     model_reply(-1, slots, &reply);
+}
+
+void SessionRuntime::freeweight_command(const std::string& cmd) {
+    std::vector<int> devs;
+    for (const basalt::model::GpuCards::Card& c : o.gpus.cards) devs.push_back(c.device);
+    basalt::freeweight::handle_serve_command(
+        cmd, slot_session(0), model_file, o.model, model_.desc(), devs, o.cvec,
+        [this](std::string& next) { return next_line(next); });
 }
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
