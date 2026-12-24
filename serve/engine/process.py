@@ -829,10 +829,16 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
-        """`cvec=0|1` key for the loaded control vector (ignored by engines without one)."""
+        """`cvec=0|1` and optional `cvec_scale=<float>` keys for the loaded control vector."""
         on = sampling.get("control_vector")
         if not isinstance(on, bool):
             on = sampling.get("experimental_speed_projection")
+        scale = sampling.get("control_vector_scale")
+        has_scale = (not isinstance(scale, bool) and isinstance(scale, (int, float)) and math.isfinite(float(scale)))
+        if on is False:
+            return " cvec=0"
+        if has_scale:
+            return f" cvec_scale={float(scale):g}"
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _silent(self, what: str, run: EngineRun) -> EngineSilent:

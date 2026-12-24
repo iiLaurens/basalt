@@ -122,6 +122,8 @@ int SessionRuntime::init_after_input() {
             return 1;
         }
     }
+    if (basalt::freeweight::loaded())
+        cvec_scale_bits_cached = basalt::freeweight::scale_key(basalt::freeweight::current_scale());
     note_free_vram();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own

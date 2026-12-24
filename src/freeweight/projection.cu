@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -21,8 +22,8 @@ constexpr int kFastDir = 8;    // fast multi-direction unrolled path up to n_dir
 constexpr int kDevices = 64;
 
 struct DevTables {
-    float* dir = nullptr;   // [n_layers, n_dir, n_embd]
-    int* on = nullptr;      // device int flag: 1 = apply projection, 0 = stock passthrough
+    float* dir = nullptr;     // [n_layers, n_dir, n_embd]
+    float* scale = nullptr;   // persistent device float: 0.0f = stock passthrough, else projection scale
 };
 
 struct State {
@@ -35,6 +36,8 @@ struct State {
     int32_t last = -1;
     int32_t active_count = 0;
     float scale = 1.0f;
+    float default_scale = 1.0f;
+    float startup_scale = 1.0f;
     Mode mode = Mode::Project;
     bool on_host = false;
 };
@@ -81,15 +84,15 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
 __global__ void __launch_bounds__(kThreads) project_fast_kernel(
     float* __restrict__ R,
     const float* __restrict__ layer_dir,
-    const int* __restrict__ on,
+    const float* __restrict__ scale_ptr,
     int mode,
-    float scale,
     int n_embd,
     int n_dir,
     int64_t row_stride) {
     basalt::kernels::pdl_wait();
     basalt::kernels::pdl_launch_dependents();
-    if (*on == 0 || scale == 0.0f) return;
+    const float scale = (scale_ptr != nullptr) ? *scale_ptr : 0.0f;
+    if (scale == 0.0f) return;
     const int64_t t = blockIdx.x;
     const int c = blockIdx.y;
     float* r = R + t * row_stride + (int64_t) c * n_embd;
@@ -147,9 +150,8 @@ __global__ void __launch_bounds__(kThreads) project_fast_kernel(
 __global__ void __launch_bounds__(kThreads) project_norm_pack_fast_kernel(
     float* __restrict__ R,
     const float* __restrict__ layer_dir,
-    const int* __restrict__ on,
+    const float* __restrict__ scale_ptr,
     int mode,
-    float scale,
     int n_embd,
     int n_dir,
     const float* __restrict__ next_w,
@@ -158,7 +160,8 @@ __global__ void __launch_bounds__(kThreads) project_norm_pack_fast_kernel(
     float* __restrict__ xn_f32) {
     basalt::kernels::pdl_wait();
     basalt::kernels::pdl_launch_dependents();
-    const bool steer = (layer_dir != nullptr && on != nullptr && *on != 0 && scale != 0.0f);
+    const float scale = (scale_ptr != nullptr) ? *scale_ptr : 0.0f;
+    const bool steer = (layer_dir != nullptr && scale != 0.0f);
     float nw[kMaxRegK];
 #pragma unroll
     for (int k = 0; k < kMaxRegK; ++k) {
@@ -250,15 +253,15 @@ __global__ void __launch_bounds__(kThreads) project_norm_pack_fast_kernel(
 __global__ void __launch_bounds__(kThreads) project_general_kernel(
     float* __restrict__ R,
     const float* __restrict__ layer_dir,
-    const int* __restrict__ on,
+    const float* __restrict__ scale_ptr,
     int mode,
-    float scale,
     int n_embd,
     int n_dir,
     int64_t row_stride) {
     basalt::kernels::pdl_wait();
     basalt::kernels::pdl_launch_dependents();
-    if (*on == 0 || scale == 0.0f) return;
+    const float scale = (scale_ptr != nullptr) ? *scale_ptr : 0.0f;
+    if (scale == 0.0f) return;
     const int64_t t = blockIdx.x;
     const int c = blockIdx.y;
     float* r = R + t * row_stride + (int64_t) c * n_embd;
@@ -313,18 +316,24 @@ __global__ void capture_row_mean_kernel(
 void free_all_devices() {
     int prev = 0;
     const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    const float zero = 0.0f;
     for (int d = 0; d < kDevices; ++d) {
-        if (g_st.dev[d].dir == nullptr && g_st.dev[d].on == nullptr) continue;
+        if (g_st.dev[d].dir == nullptr && g_st.dev[d].scale == nullptr) continue;
         cudaSetDevice(d);
         cudaDeviceSynchronize();
-        if (g_st.dev[d].dir != nullptr) cudaFree(g_st.dev[d].dir);
-        if (g_st.dev[d].on != nullptr) cudaFree(g_st.dev[d].on);
-        g_st.dev[d] = DevTables{};
+        if (g_st.dev[d].scale != nullptr) {
+            // Keep the 4-byte device slot allocated so any previously captured CUDA graph sees 0.0f safely.
+            (void) core::device_copy(g_st.dev[d].scale, &zero, sizeof(float), cudaMemcpyHostToDevice);
+        }
+        if (g_st.dev[d].dir != nullptr) {
+            cudaFree(g_st.dev[d].dir);
+            g_st.dev[d].dir = nullptr;
+        }
     }
     if (have_prev) cudaSetDevice(prev);
 }
 
-bool upload_to_device(int dev, const std::vector<float>& dirs, int flag, std::string& err) {
+bool upload_to_device(int dev, const std::vector<float>& dirs, float scale, std::string& err) {
     if (dev < 0 || dev >= kDevices) {
         err = "freeweight: invalid CUDA device index";
         return false;
@@ -338,13 +347,24 @@ bool upload_to_device(int dev, const std::vector<float>& dirs, int flag, std::st
     }
     DevTables& t = g_st.dev[dev];
     const size_t bytes = dirs.size() * sizeof(float);
+    const bool need_scale = (t.scale == nullptr);
+    if (need_scale && cudaMalloc(&t.scale, sizeof(float)) != cudaSuccess) {
+        t.scale = nullptr;
+        cudaSetDevice(prev);
+        err = "freeweight: device allocation failed on GPU " + std::to_string(dev);
+        return false;
+    }
     if (cudaMalloc(&t.dir, bytes) != cudaSuccess ||
-        cudaMalloc(&t.on, sizeof(int)) != cudaSuccess ||
         core::device_copy(t.dir, dirs.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-        core::device_copy(t.on, &flag, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
-        if (t.dir != nullptr) cudaFree(t.dir);
-        if (t.on != nullptr) cudaFree(t.on);
-        t = DevTables{};
+        core::device_copy(t.scale, &scale, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (t.dir != nullptr) {
+            cudaFree(t.dir);
+            t.dir = nullptr;
+        }
+        if (need_scale && t.scale != nullptr) {
+            cudaFree(t.scale);
+            t.scale = nullptr;
+        }
         cudaSetDevice(prev);
         err = "freeweight: device allocation failed on GPU " + std::to_string(dev);
         return false;
@@ -398,9 +418,13 @@ bool upload(
     std::sort(devs.begin(), devs.end());
     devs.erase(std::unique(devs.begin(), devs.end()), devs.end());
 
-    const int flag = 1;
+    const float canon_scale = (scale == 0.0f) ? 0.0f : scale;
+    if (!std::isfinite(canon_scale)) {
+        err = "freeweight: non-finite scale";
+        return false;
+    }
     for (int d : devs) {
-        if (!upload_to_device(d, dirs, flag, err)) {
+        if (!upload_to_device(d, dirs, canon_scale, err)) {
             free_all_devices();
             return false;
         }
@@ -412,9 +436,11 @@ bool upload(
     g_st.n_dir = n_dir;
     g_st.first = std::max<int32_t>(1, first);
     g_st.last = (last > 0 && last < n_layers) ? last : (n_layers - 1);
-    g_st.scale = scale;
+    g_st.scale = canon_scale;
+    g_st.default_scale = canon_scale;
+    g_st.startup_scale = canon_scale;
     g_st.mode = mode;
-    g_st.on_host = true;
+    g_st.on_host = (canon_scale != 0.0f);
     g_st.active_count = 0;
     for (int32_t l = g_st.first; l <= g_st.last; ++l) {
         if (g_st.active[(size_t) l]) ++g_st.active_count;
@@ -426,22 +452,59 @@ bool upload(
 void unload() {
     detail::g_loaded.store(false, std::memory_order_release);
     free_all_devices();
+    DevTables saved[kDevices];
+    for (int d = 0; d < kDevices; ++d) saved[d].scale = g_st.dev[d].scale;
     g_st = State{};
+    for (int d = 0; d < kDevices; ++d) g_st.dev[d].scale = saved[d].scale;
+}
+
+bool set_scale(float s) {
+    if (!std::isfinite(s)) return false;
+    if (s == 0.0f) s = 0.0f;
+    if (!detail::g_loaded.load(std::memory_order_acquire)) return true;
+    if (scale_key(s) == scale_key(g_st.scale)) return true;
+    int prev = 0;
+    const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    for (int d = 0; d < kDevices; ++d) {
+        if (g_st.dev[d].scale == nullptr || g_st.dev[d].dir == nullptr) continue;
+        cudaSetDevice(d);
+        cudaDeviceSynchronize();
+        core::device_copy(g_st.dev[d].scale, &s, sizeof(float), cudaMemcpyHostToDevice);
+    }
+    if (have_prev) cudaSetDevice(prev);
+    g_st.scale = s;
+    g_st.on_host = (s != 0.0f);
+    return true;
+}
+
+bool set_default_scale(float s) {
+    if (!std::isfinite(s)) return false;
+    if (s == 0.0f) s = 0.0f;
+    g_st.default_scale = s;
+    return true;
+}
+
+float current_scale() {
+    return detail::g_loaded.load(std::memory_order_relaxed) ? g_st.scale : 0.0f;
+}
+
+float default_scale() {
+    return detail::g_loaded.load(std::memory_order_relaxed) ? g_st.default_scale : 0.0f;
+}
+
+float startup_scale() {
+    return detail::g_loaded.load(std::memory_order_relaxed) ? g_st.startup_scale : 0.0f;
+}
+
+bool scale_allows_disk(float s) {
+    if (!detail::g_loaded.load(std::memory_order_relaxed)) return true;
+    if (s == 0.0f) return true;
+    return scale_key(s) == scale_key(g_st.startup_scale);
 }
 
 void set_enabled(bool on) {
-    if (!detail::g_loaded.load(std::memory_order_acquire) || on == g_st.on_host) return;
-    int prev = 0;
-    const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
-    const int v = on ? 1 : 0;
-    for (int d = 0; d < kDevices; ++d) {
-        if (g_st.dev[d].on == nullptr) continue;
-        cudaSetDevice(d);
-        cudaDeviceSynchronize();
-        core::device_copy(g_st.dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
-    }
-    if (have_prev) cudaSetDevice(prev);
-    g_st.on_host = on;
+    if (!detail::g_loaded.load(std::memory_order_acquire)) return;
+    (void) set_scale(on ? g_st.default_scale : 0.0f);
 }
 
 bool enabled() {
@@ -458,6 +521,7 @@ StatusInfo status() {
     s.first = g_st.first;
     s.last = g_st.last;
     s.scale = g_st.scale;
+    s.default_scale = g_st.default_scale;
     s.mode = g_st.mode;
     return s;
 }
@@ -516,10 +580,10 @@ void on_layer_end_slow(int64_t layer, float* R, int64_t T, int64_t n_streams, in
     const dim3 grid((unsigned) T, (unsigned) n_streams);
     if (g_st.n_embd <= kThreads * kMaxRegK && g_st.n_dir <= kFastDir) {
         basalt::kernels::launch_pdl(project_fast_kernel, grid, dim3(kThreads), 0, cs,
-                                    R, layer_dir, t.on, (int) g_st.mode, g_st.scale, g_st.n_embd, g_st.n_dir, row_stride_floats);
+                                    R, layer_dir, t.scale, (int) g_st.mode, g_st.n_embd, g_st.n_dir, row_stride_floats);
     } else {
         basalt::kernels::launch_pdl(project_general_kernel, grid, dim3(kThreads), 0, cs,
-                                    R, layer_dir, t.on, (int) g_st.mode, g_st.scale, g_st.n_embd, g_st.n_dir, row_stride_floats);
+                                    R, layer_dir, t.scale, (int) g_st.mode, g_st.n_embd, g_st.n_dir, row_stride_floats);
     }
     if (cudaPeekAtLastError() != cudaSuccess) {
         throw std::runtime_error("freeweight: projection kernel launch failed");
@@ -544,7 +608,7 @@ void on_layer_end_norm_pack(
         on_layer_end_slow(layer, R, T, 1, embd, stream);
         if (next_w != nullptr && embd > 0 && embd <= kThreads * kMaxRegK) {
             basalt::kernels::launch_pdl(project_norm_pack_fast_kernel, dim3((unsigned) T), dim3(kThreads), 0, cs,
-                                        R, (const float*) nullptr, (const int*) nullptr, 0, 0.0f, embd, 0,
+                                        R, (const float*) nullptr, (const float*) nullptr, 0, embd, 0,
                                         next_w, eps, static_cast<uint16_t*>(act_bf16), xn_f32);
             if (cudaPeekAtLastError() != cudaSuccess) {
                 throw std::runtime_error("freeweight: norm_pack kernel launch failed");
@@ -555,19 +619,19 @@ void on_layer_end_norm_pack(
 
     const bool do_proj = covers(layer);
     const float* layer_dir = nullptr;
-    const int* on_ptr = nullptr;
+    const float* scale_ptr = nullptr;
     if (do_proj) {
         const DevTables& t = g_st.dev[cur_device()];
         if (t.dir == nullptr) {
             throw std::runtime_error("freeweight: projection table is not uploaded on current CUDA device");
         }
         layer_dir = t.dir + (size_t) layer * (size_t) g_st.n_dir * (size_t) g_st.n_embd;
-        on_ptr = t.on;
+        scale_ptr = t.scale;
     }
 
     if (embd > 0 && embd <= kThreads * kMaxRegK && (!do_proj || g_st.n_dir <= kFastDir)) {
         basalt::kernels::launch_pdl(project_norm_pack_fast_kernel, dim3((unsigned) T), dim3(kThreads), 0, cs,
-                                    R, layer_dir, on_ptr, (int) g_st.mode, g_st.scale, embd, g_st.n_dir,
+                                    R, layer_dir, scale_ptr, (int) g_st.mode, embd, g_st.n_dir,
                                     next_w, eps, static_cast<uint16_t*>(act_bf16), xn_f32);
         if (cudaPeekAtLastError() != cudaSuccess) {
             throw std::runtime_error("freeweight: fused project_norm_pack launch failed");

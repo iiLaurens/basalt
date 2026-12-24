@@ -677,6 +677,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
+        elif key == "control_vector_scale":
+            import math
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected a finite number")
+            out[key] = float(value)
         else:
             print(f"[server] warning: sampling.{key} is not a known key, ignored", flush=True)
     return out

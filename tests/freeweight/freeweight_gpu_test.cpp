@@ -6,7 +6,9 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -218,6 +220,83 @@ void test_fused_norm_pack() {
     basalt::freeweight::unload();
 }
 
+void test_graph_scale_switch() {
+    const int L = 3, E = 3072, K = 3, T = 4, active_l = 1;
+
+    std::vector<float> dirs((size_t) L * K * E, 0.0f);
+    std::vector<uint8_t> active((size_t) L, 0);
+    active[(size_t) active_l] = 1;
+    std::vector<float> raw((size_t) K * E);
+    for (int j = 0; j < K; ++j)
+        for (int i = 0; i < E; ++i)
+            raw[(size_t) j * E + i] = std::sin(0.11f * (float) ((j + 1) * (i + 5))) + 0.3f * std::cos(0.05f * (float) (i + j));
+    float* D = dirs.data() + (size_t) active_l * K * E;
+    basalt::freeweight::orthonormalize_layer(raw.data(), E, K, D);
+
+    std::vector<float> h_x((size_t) T * E);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(0.029f * (float) (i + 3)) * 1.7f + 0.1f;
+
+    std::string err;
+    check(basalt::freeweight::upload(dirs, active, L, E, K, basalt::freeweight::Mode::Project, 1.0f, 1, L - 1, {}, err),
+          "graph scale upload");
+    check(basalt::freeweight::scale_allows_disk(0.0f), "disk allows 0.0");
+    check(basalt::freeweight::scale_allows_disk(1.0f), "disk allows startup scale");
+    check(!basalt::freeweight::scale_allows_disk(0.5f), "disk skips custom scale");
+    check(!basalt::freeweight::set_scale(std::numeric_limits<float>::quiet_NaN()), "rejects NaN scale");
+    check(!basalt::freeweight::set_scale(std::numeric_limits<float>::infinity()), "rejects Inf scale");
+
+    float* d_x = nullptr;
+    cudaStream_t st = nullptr;
+    check(cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess, "graph malloc x");
+    check(cudaStreamCreate(&st) == cudaSuccess, "graph stream");
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    check(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) == cudaSuccess, "graph begin capture");
+    basalt::freeweight::on_layer_end(active_l, d_x, T, 1, E, st);
+    check(cudaStreamEndCapture(st, &graph) == cudaSuccess, "graph end capture");
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess, "graph instantiate");
+
+    for (float sc : {0.0f, 0.5f, 1.0f, 1.5f, -0.0f}) {
+        check(basalt::freeweight::set_scale(sc), "set_scale");
+        check(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess,
+              "graph H2D");
+        check(cudaGraphLaunch(exec, st) == cudaSuccess, "graph launch");
+        check(cudaStreamSynchronize(st) == cudaSuccess, "graph sync");
+
+        std::vector<float> got(h_x.size());
+        check(cudaMemcpy(got.data(), d_x, got.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+              "graph D2H");
+
+        if (sc == 0.0f) {
+            check(std::memcmp(got.data(), h_x.data(), got.size() * sizeof(float)) == 0,
+                  "graph replay at scale 0.0 is bitwise stock");
+            continue;
+        }
+        double max_abs = 0.0;
+        for (int t = 0; t < T; ++t) {
+            std::vector<double> dots((size_t) K, 0.0);
+            for (int j = 0; j < K; ++j) {
+                for (int d = 0; d < E; ++d) {
+                    dots[(size_t) j] += (double) h_x[(size_t) t * E + d] * (double) D[(size_t) j * E + d];
+                }
+            }
+            for (int d = 0; d < E; ++d) {
+                double ref = (double) h_x[(size_t) t * E + d];
+                for (int j = 0; j < K; ++j) ref -= (double) sc * dots[(size_t) j] * (double) D[(size_t) j * E + d];
+                max_abs = std::max(max_abs, std::fabs((double) got[(size_t) t * E + d] - ref));
+            }
+        }
+        check(max_abs < 1e-4, "graph replay matches CPU reference across scales");
+    }
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(st);
+    cudaFree(d_x);
+    basalt::freeweight::unload();
+}
+
 }  // namespace
 
 int main() {
@@ -233,6 +312,7 @@ int main() {
     run_project_case(1024, 1, 2, 4, basalt::freeweight::Mode::Add, 0.5f);
     test_multichunk_capture();
     test_fused_norm_pack();
+    test_graph_scale_switch();
     if (g_fail == 0) {
         std::cout << "freeweight_gpu_test: PASS\n";
         return 0;

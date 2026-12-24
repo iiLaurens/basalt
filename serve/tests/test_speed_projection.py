@@ -65,6 +65,17 @@ class Http(unittest.TestCase):
         self.assertIn(" cvec=0", self.sent(control_vector=False))
         self.assertIn(" cvec=1", self.sent(control_vector=True))
 
+    def test_scale_reaches_the_engine_as_cvec_scale(self):
+        self.assertIn(" cvec_scale=0.5", self.sent(control_vector_scale=0.5))
+        self.assertIn(" cvec_scale=0", self.sent(control_vector_scale=0))
+        self.assertIn(" cvec_scale=1.5", self.sent(control_vector=True, control_vector_scale=1.5))
+        s = self.sent(control_vector=False, control_vector_scale=0.5)
+        self.assertIn(" cvec=0", s)
+        self.assertNotIn("cvec_scale=", s)
+        for bad in (True, False, None, "0.5", float("nan"), float("inf")):
+            with self.subTest(bad=bad):
+                self.assertEqual(ProcessEngine.projection_key({"control_vector_scale": bad}), "")
+
     def test_absent_sends_no_cvec_key(self):
         for extra in ({}, {KEY: None}):
             with self.subTest(extra=extra):

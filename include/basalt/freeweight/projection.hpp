@@ -5,10 +5,19 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace basalt::freeweight {
+
+/// Canonical IEEE-754 bit pattern for a control-vector scale (`-0.0f` normalized to `+0.0f`).
+inline uint32_t scale_key(float s) {
+    if (s == 0.0f) s = 0.0f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &s, sizeof(bits));
+    return bits;
+}
 
 /// Fast-path state flags checked inline by models before calling into projection.cu.
 /// Both stay false when FreeWeights is inactive, making the model hook a single predicted-not-taken branch.
@@ -49,6 +58,16 @@ void unload();
 void set_enabled(bool on);
 bool enabled();
 
+/// Per-request scale update (between requests). Writes 4 bytes to each device's persistent scale slot without
+/// invalidating captured CUDA graphs. Returns false if `s` is non-finite.
+bool set_scale(float s);
+bool set_default_scale(float s);
+float current_scale();
+float default_scale();
+float startup_scale();
+/// True if KV state computed with scale `s` may be read from or written to the binary disk cache.
+bool scale_allows_disk(float s);
+
 /// Summary counts of the currently loaded map (0 if unloaded).
 struct StatusInfo {
     bool is_loaded = false;
@@ -59,6 +78,7 @@ struct StatusInfo {
     int32_t first = 0;
     int32_t last = -1;
     float scale = 1.0f;
+    float default_scale = 1.0f;
     Mode mode = Mode::Project;
 };
 StatusInfo status();

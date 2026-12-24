@@ -6,6 +6,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
 
+#include <cstring>
+
 #include "batch_plan.hpp"
 #include "media_cache.hpp"
 #include "prompt_parts.hpp"
@@ -93,6 +95,12 @@ public:
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
+    bool cvec_disk_allowed_bits(uint32_t scale_bits) const override {
+        if (!basalt::freeweight::loaded()) return true;
+        float s = 0.0f;
+        std::memcpy(&s, &scale_bits, sizeof(s));
+        return basalt::freeweight::scale_allows_disk(s);
+    }
     void freeweight_command(const std::string& cmd) override;
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
@@ -122,7 +130,8 @@ public:
     std::vector<CardFacts> card_facts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false,
+                 uint32_t cvec_scale_bits = 0);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
@@ -372,9 +381,26 @@ private:
     Flow complete_begin() override;
     Flow make_room() override;
     bool release_room() override;
+    bool cvec_wanted() const override {
+        if (basalt::freeweight::loaded() && req_cvec_scale_given) return req_cvec_scale != 0.0f;
+        return req_cvec != 0;
+    }
+    uint32_t cvec_scale_bits_wanted() const override {
+        if (!basalt::freeweight::loaded()) return 0;
+        const float s = req_cvec_scale_given ? req_cvec_scale : (req_cvec != 0 ? basalt::freeweight::default_scale() : 0.0f);
+        return basalt::freeweight::scale_key(s);
+    }
+    bool cvec_disk_allowed() const override {
+        if (!basalt::freeweight::loaded()) return true;
+        const float s = req_cvec_scale_given ? req_cvec_scale : (req_cvec != 0 ? basalt::freeweight::default_scale() : 0.0f);
+        return basalt::freeweight::scale_allows_disk(s);
+    }
     void set_cvec() override {
         rt_.session().set_control_vector(want_cvec);
-        basalt::freeweight::set_enabled(want_cvec);
+        if (basalt::freeweight::loaded() && req_cvec_scale_given)
+            (void) basalt::freeweight::set_scale(req_cvec_scale);
+        else
+            basalt::freeweight::set_enabled(want_cvec);
     }
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;

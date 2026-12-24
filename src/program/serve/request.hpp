@@ -54,6 +54,8 @@ protected:
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
+    bool req_cvec_scale_given{};
+    float req_cvec_scale{};
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -80,6 +82,8 @@ protected:
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
     bool want_cvec{};
+    uint32_t want_cvec_scale_bits{};
+    bool want_cvec_disk{true};
     int slot_b{};
     bool in_slot{};
     bool slot_swapped{};
@@ -230,7 +234,11 @@ protected:
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
     virtual bool cvec_wanted() const { return req_cvec != 0; }
-    /// Switch the loaded vector to `want_cvec` before the prompt is read.
+    /// Canonical float bits for the effective control-vector scale (0 when unused/off).
+    virtual uint32_t cvec_scale_bits_wanted() const { return 0; }
+    /// True if this request's control-vector scale may read from or write to the disk cache.
+    virtual bool cvec_disk_allowed() const { return true; }
+    /// Switch the loaded vector to `want_cvec` / `req_cvec_scale` before the prompt is read.
     virtual void set_cvec() {}
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }

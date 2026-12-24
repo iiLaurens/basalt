@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -145,6 +146,27 @@ void handle_serve_command(
     if (sub == "UNLOAD") {
         unload();
         std::printf("FREEWEIGHT OK loaded=0\n");
+        std::fflush(stdout);
+        return;
+    }
+
+    if (sub == "SCALE") {
+        if (!loaded()) { emit_err("SCALE requires a loaded control vector"); return; }
+        std::string val = args;
+        if (val.rfind("scale=", 0) == 0) val = val.substr(6);
+        else if (val.rfind("strength=", 0) == 0) val = val.substr(9);
+        char* end = nullptr;
+        const float s = std::strtof(val.c_str(), &end);
+        if (val.empty() || end == val.c_str() || *end != '\0' || !std::isfinite(s)) {
+            emit_err("SCALE requires a finite float");
+            return;
+        }
+        if (!set_default_scale(s) || !set_scale(s)) {
+            emit_err("SCALE rejected non-finite value");
+            return;
+        }
+        const StatusInfo st = status();
+        std::printf("FREEWEIGHT OK loaded=1 enabled=%d strength=%.4f\n", st.is_enabled ? 1 : 0, st.scale);
         std::fflush(stdout);
         return;
     }

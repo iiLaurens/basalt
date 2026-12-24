@@ -151,6 +151,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
     const bool cvec = b >= 0 ? bs[(size_t) b].cvec : cvec_cached;
+    const uint32_t cvec_bits = b >= 0 ? bs[(size_t) b].cvec_scale_bits : cvec_scale_bits_cached;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const int active = active_;
     set_active(b >= 0 ? b : 0);
@@ -165,7 +166,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
     // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
     const bool stream_park = park_prefers_stream();
-    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
+    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec && solo_cvec_scale_bits() == cvec_bits;
     basalt::core::Admission ram_why;
     bool to_ram = keep && !stream_park && slot_park_fits(est, cks, merge_solo, warm_credit) &&
         capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor, &ram_why);
@@ -177,7 +178,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
-        if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
+        if (capture(image, ids, imgs, {}, cvec, e, nullptr, false, cvec_bits) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
             if (merge_solo) {
                 merge_prefix_checkpoints(
@@ -195,7 +196,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                                   (unsigned long long) ((lock.locked + lock.skipped) >> 20),
                                   (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+                if (cvec_disk_allowed_bits(sc.cvec_scale_bits) &&
+                    !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
             release_park_heap();
         } else {
             if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
@@ -207,8 +209,8 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     // floor, not the RAM tier's.
     const basalt::core::ConversationFloor guard = guard_park_floor();
     bool to_disk = false, written = false, beside_failed = false;
-    const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
-    if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
+    const bool stored = !to_ram && keep && disk.enabled() && cvec_disk_allowed_bits(cvec_bits) && disk_has(ids, imgs, cks, cvec);
+    if (!to_ram && !stored && keep && disk.enabled() && cvec_disk_allowed_bits(cvec_bits) && tokens >= disk_min_floor()) {
         bool refused_before = false;
         if (session().streams_cells()) {
             std::string se;
@@ -221,7 +223,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
             disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
-            if (capture(image, ids, imgs, {}, cvec, e)) {
+            if (capture(image, ids, imgs, {}, cvec, e, nullptr, false, cvec_bits)) {
                 image.checkpoints = cks;
                 bytes = image.bytes();
                 to_disk = disk.put(std::move(image), disk_queue_cap());

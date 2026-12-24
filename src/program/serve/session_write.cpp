@@ -27,7 +27,7 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
 /// The session's conversation as an image: its running state and its positional state by layer.
 bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
              const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-             basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
+             basalt::core::ConversationSegmentPool* pool, bool reuse_restored, uint32_t cvec_scale_bits) {
     const int64_t positions = (int64_t) ids.size();
     const bool retained = reuse_restored && conversations->peek_reuse(&session()) != nullptr;
     // A retained capture admits its growth peak; warm credit only funds fresh captures.
@@ -70,6 +70,7 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     }
     image.checkpoints = cks;
     image.cvec = cvec;
+    image.cvec_scale_bits = cvec_scale_bits;
     return true;
 }
 
@@ -234,10 +235,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (!ram_on && !disk.enabled()) return park_untiered();
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
-        const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+        const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached, cvec_scale_bits_cached);
         const size_t dropped = cover
-            ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
-            : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
+            ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached, cvec_scale_bits_cached)
+            : conversations->drop_superseded(live, live_imgs, checks, cvec_cached, 0, false, cvec_scale_bits_cached);
         if (dropped)
             basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                               "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
@@ -247,7 +248,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
             return true;
         }
     }
-    const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
+    const bool disk_wants = disk.enabled() && cvec_disk_allowed_bits(cvec_scale_bits_cached) &&
+                            !disk_has(live, live_imgs, checks, cvec_cached);
     bool to_disk = !ram_on;
     if (to_disk && !disk_wants) return true;
     const int64_t positions = (int64_t) live.size();
@@ -371,7 +373,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
+    if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true, cvec_scale_bits_cached)) {
         if (!state_refused) return false;
         // not a failure of the request: the conversation is read again if it comes back
         note_state_refused("parking a conversation", err);
@@ -389,7 +391,8 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     report_conversations();
     for (auto& s : conversations->take_spilled())
-        if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), disk_queue_cap());
+        if (cvec_disk_allowed_bits(s.cvec_scale_bits) &&
+            !disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), disk_queue_cap());
     release_park_heap();
     return true;
 }
@@ -433,7 +436,8 @@ bool SessionRuntime::park_untiered() {
     basalt::core::SavedConversation image;
     bool captured = false;
     try {
-        captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
+        captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr, false,
+                           cvec_scale_bits_cached);
     } catch (const std::bad_alloc&) {
         err = "out of memory";
     }

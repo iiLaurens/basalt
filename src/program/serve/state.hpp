@@ -361,6 +361,7 @@ public:
     uint64_t check_bytes{};
     uint64_t check_clock{};
     bool cvec_cached{};
+    uint32_t cvec_scale_bits_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
@@ -422,6 +423,7 @@ public:
     }
     basalt::core::ConversationFloor disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
+    virtual bool cvec_disk_allowed_bits(uint32_t) const { return true; }
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -525,6 +527,7 @@ public:
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         bool cvec = true;              ///< the control vector setting `ids` were read with
+        uint32_t cvec_scale_bits = 0;  ///< canonical float scale bits when a Freeweight map is loaded
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -657,6 +660,7 @@ public:
         std::vector<ImgKey> live_imgs;
         bool live_ok = false, cvec = true;
         std::vector<ConvCheckpoint> checks;
+        uint32_t cvec_scale_bits = 0;
     };
     SoloBook* solo_out{};
     /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
@@ -677,6 +681,7 @@ public:
     }
     std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
     bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
+    uint32_t solo_cvec_scale_bits() const { return solo_out != nullptr ? solo_out->cvec_scale_bits : cvec_scale_bits_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
