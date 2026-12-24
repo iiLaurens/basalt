@@ -1,6 +1,6 @@
 name: ci
 
-# A pull request builds what its files could break, and main builds everything. tools/ci_plan.py reads the changed files
+# A pull request builds what its files could break, and main (plus the freeweight branch) builds everything. tools/ci_plan.py reads the changed files
 # and the CMake files and writes the build matrix; its header lists the rows. In short: Python, docs and UI build nothing;
 # one model's own files build that model alone on ubuntu-24.04 and windows-2022; shared C++/CUDA/CMake builds the whole
 # engine on those two, and on the two Arm64 runners too when it is a CPU kernel, platform code or CMake; ci.yml, the
@@ -19,7 +19,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main]
+    branches: [main, freeweight]
     paths-ignore:
       - "docs/**"
       - "**.md"
